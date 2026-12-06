@@ -1,0 +1,102 @@
+name: Zyroz - Publish assets
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '*.zip'
+      - 'zyroz-validator.jar'
+      - '.github/workflows/publish-assets.yml'
+permissions:
+  contents: write
+concurrency:
+  group: zyroz-assets-main
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.repository == 'Luffydjdj/zyroz-assets'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: main
+      - name: Validate all new cosmetic packs
+        shell: bash
+        run: |
+          set -eu
+          export PATH="$JAVA_HOME_21_X64/bin:$PATH"
+          stage=$(mktemp -d "$RUNNER_TEMP/zyroz-packs.XXXXXX")
+          echo "ZYROZ_STAGE=$stage" >> "$GITHUB_ENV"
+          python3 - "$stage" <<'PY'
+          import pathlib, re, shutil, sys
+          dest = pathlib.Path(sys.argv[1])
+          builtin = {'angel-wings-v1.zip', 'gloomwing-v1.zip', 'nexus-v1.zip'}
+          files = sorted(p for p in pathlib.Path('.').glob('*.zip') if p.name not in builtin)
+          if len(files) > 32: raise SystemExit('Too many packs (maximum 32)')
+          total = 0
+          for f in files:
+              if f.is_symlink() or not f.is_file() or not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,63}\.zip', f.name):
+                  raise SystemExit('Invalid pack filename: ' + f.name)
+              n = f.stat().st_size
+              total += n
+              if not 1 <= n <= 24*1024*1024 or total > 64*1024*1024:
+                  raise SystemExit('Pack size limit exceeded')
+              shutil.copyfile(f, dest / f.name)
+          print(f'Validating {len(files)} external packs; three built-in ZIPs are excluded.')
+          PY
+          java -jar zyroz-validator.jar "$stage"
+      - name: Sign manifest and prepare public configuration
+        shell: bash
+        env:
+          ZYROZ_SIGNING_KEY: ${{ secrets.ZYROZ_SIGNING_KEY }}
+        run: |
+          set -eu
+          python3 <<'PY'
+          import base64, hashlib, json, os, pathlib, shutil, subprocess, tempfile, time
+          stage = pathlib.Path(os.environ['ZYROZ_STAGE'])
+          output = pathlib.Path('wardrobe')
+          config = pathlib.Path('asset-distribution.properties')
+          secret = os.environ.pop('ZYROZ_SIGNING_KEY', '').strip()
+          if not secret: raise SystemExit('Missing repository secret ZYROZ_SIGNING_KEY')
+          with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as tmp:
+              key = pathlib.Path(tmp)/'private.pem'
+              key.touch(mode=0o600)
+              key.write_text(secret+'\n', encoding='ascii')
+              pub = subprocess.check_output(['openssl','pkey','-in',str(key),'-pubout','-outform','DER'])
+              # Ed25519 SubjectPublicKeyInfo: 12-byte header and 32-byte public key.
+              if len(pub) != 44 or pub[:12].hex() != '302a300506032b6570032100':
+                  raise SystemExit('Signing key must be Ed25519')
+              pub64 = base64.b64encode(pub).decode('ascii')
+              props = ('enabled=true\nbaseUrl=https://raw.githubusercontent.com/Luffydjdj/zyroz-assets/main/wardrobe/\npublicKey='+pub64+'\n')
+              if config.exists():
+                  old_key = next((x.split('=',1)[1] for x in config.read_text().splitlines() if x.startswith('publicKey=')), None)
+                  if old_key != pub64: raise SystemExit('Signing key changed: refusing to break existing clients')
+              previous = 0
+              if (output/'index.json').exists():
+                  previous = int(json.loads((output/'index.json').read_bytes())['revision'])
+              revision = max(previous+1, int(time.time()))
+              if not 1 <= revision <= 2**63-1: raise SystemExit('Invalid revision')
+              packs = [{'name':p.name,'bytes':p.stat().st_size,'sha256':hashlib.file_digest(p.open('rb'),'sha256').hexdigest()} for p in sorted(stage.glob('*.zip'))]
+              raw = json.dumps({'format':1,'revision':revision,'packs':packs},ensure_ascii=True,separators=(',',':')).encode()+b'\n'
+              (stage/'index.json').write_bytes(raw)
+              subprocess.run(['openssl','pkeyutl','-sign','-rawin','-inkey',str(key),'-in',str(stage/'index.json'),'-out',str(stage/'index.sig')],check=True)
+              if (stage/'index.sig').stat().st_size != 64: raise SystemExit('Invalid signature')
+              public = pathlib.Path(tmp)/'public.der'; public.write_bytes(pub)
+              subprocess.run(['openssl','pkeyutl','-verify','-rawin','-pubin','-keyform','DER','-inkey',str(public),'-in',str(stage/'index.json'),'-sigfile',str(stage/'index.sig')],check=True)
+              if output.is_symlink() or (output.exists() and not output.is_dir()): raise SystemExit('Invalid output directory')
+              if output.exists(): shutil.rmtree(output)
+              shutil.copytree(stage,output)
+              config.write_text(props,encoding='ascii')
+              print(f'Revision {revision}: {len(packs)} verified external packs')
+          PY
+      - name: Publish atomically in one Git commit
+        shell: bash
+        run: |
+          set -eu
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A -- wardrobe asset-distribution.properties
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m 'Publish signed Zyroz cosmetic catalog'
+          git push origin HEAD:main
